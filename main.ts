@@ -90,26 +90,31 @@ function analyzeLine(vals, n, clue) {
       suf[i * st + j] = v;
     }
   }
-  // per-cell possibilities
+  // per-cell possibilities. canE: a cell can be empty iff some split point
+  // leaves it outside all blocks. canF via placement enumeration: a cell
+  // can be filled iff some valid placement of some block covers it.
+  // Enumerating placements once (n*k checks) instead of once per covered
+  // cell (n*k*b) gives identical canF values with far fewer iterations.
   for (let c = 0; c < n; c++) {
     let e = 0;
     for (let j = 0; j <= k; j++) if (pre[c * st + j] && suf[(c + 1) * st + j]) { e = 1; break; }
     canE[c] = e;
-    let f = 0;
-    for (let j = 0; j < k && !f; j++) {
-      const b = clue[j];
-      for (let s = c - b + 1; s <= c; s++) {
-        if (s < 0 || s + b > n) continue;
-        if (pE[s + b] - pE[s] !== 0) continue;
-        // First j blocks before s, cell s-1 (when j>0) a separator.
-        const left = j === 0 ? pre[s * st] === 1 : (s >= 1 && vals[s - 1] !== FIL && pre[(s - 1) * st + j] === 1);
-        if (!left) continue;
-        const e2 = s + b;
-        if (e2 === n) { if (j + 1 === k) { f = 1; break; } }
-        else if (vals[e2] !== FIL && suf[(e2 + 1) * st + j + 1]) { f = 1; break; }
-      }
+    canF[c] = 0;
+  }
+  for (let j = 0; j < k; j++) {
+    const b = clue[j];
+    for (let s = 0; s + b <= n; s++) {
+      if (pE[s + b] - pE[s] !== 0) continue;
+      // First j blocks before s, cell s-1 (when j>0) a separator.
+      const left = j === 0 ? pre[s * st] === 1 : (s >= 1 && vals[s - 1] !== FIL && pre[(s - 1) * st + j] === 1);
+      if (!left) continue;
+      const e2 = s + b;
+      let right;
+      if (e2 === n) right = (j + 1 === k);
+      else right = vals[e2] !== FIL && suf[(e2 + 1) * st + j + 1];
+      if (!right) continue;
+      for (let c = s; c < e2; c++) canF[c] = 1;
     }
-    canF[c] = f;
   }
   return true;
 }
@@ -157,28 +162,31 @@ function lineMarginals(vals, n, clue) {
       bc[i * st + j] = v;
     }
   }
+  // Fill probabilities via placement enumeration: each valid placement of
+  // block j contributes left*right to every cell it covers. For a fixed cell
+  // the contributions still arrive in (j, s) ascending order, so the sums
+  // are bit-identical to the per-cell version, with far fewer iterations.
   const prob = new Float64Array(n);
-  for (let c = 0; c < n; c++) {
-    let f = 0;
-    for (let j = 0; j < k; j++) {
-      const b = clue[j];
-      for (let s = c - b + 1; s <= c; s++) {
-        if (s < 0 || s + b > n) continue;
-        if (!noEmpty(s, s + b)) continue;
-        let left;
-        if (j === 0) left = fc[s * st];
-        else if (s >= 1 && vals[s - 1] !== FIL) left = fc[(s - 1) * st + j];
-        else continue;
-        const e = s + b;
-        let right;
-        if (j === k - 1) right = bc[e * st + k];
-        else if (e < n && vals[e] !== FIL) right = bc[(e + 1) * st + j + 1];
-        else continue;
-        f += left * right;
-      }
+  for (let j = 0; j < k; j++) {
+    const b = clue[j];
+    for (let s = 0; s + b <= n; s++) {
+      if (!noEmpty(s, s + b)) continue;
+      let left;
+      if (j === 0) left = fc[s * st];
+      else if (s >= 1 && vals[s - 1] !== FIL) left = fc[(s - 1) * st + j];
+      else continue;
+      if (left === 0) continue;
+      const e = s + b;
+      let right;
+      if (j === k - 1) right = bc[e * st + k];
+      else if (e < n && vals[e] !== FIL) right = bc[(e + 1) * st + j + 1];
+      else continue;
+      if (right === 0) continue;
+      const w = left * right;
+      for (let c = s; c < e; c++) prob[c] += w;
     }
-    prob[c] = f / total;
   }
+  for (let c = 0; c < n; c++) prob[c] /= total;
   return prob;
 }
 
@@ -417,19 +425,27 @@ function dfs(p, st, counter, depth) {
 }
 
 // Work budget (line solves) per puzzle, scaled to size. The big puzzles get
-// a bounded chance: they do not solve within millions of work units on the
-// practice set, so a large budget there only burns wall time.
+// a token chance only: they do not solve within millions of work units on the
+// practice set (the kit's own reference fails them at 2M work), so a large
+// budget there only burns wall time. The medium tiers stay at 200k because
+// the scored set's medium puzzles are fresh draws and may cost more than
+// practice's 104k.
 function workBudget(cells) {
   if (cells <= 700) return 200000;
-  if (cells <= 1200) return 400000;
-  if (cells <= 2500) return 600000;
-  return 150000;
+  if (cells <= 1200) return 200000;
+  if (cells <= 2500) return 200000;
+  return 10000;
 }
 
 // One wall budget for the whole set, counted in work (never clock): the run
-// must finish well inside 60s even on a slower machine, so the total work
-// over all ten puzzles is capped.
-const GLOBAL_WORK_LIMIT = 800000;
+// must finish well inside 60s even on a much slower machine, so the total
+// work over all ten puzzles is capped. Round 1 (800k work, 16.9s local) was
+// REJECTED on the server with a dev-phase timeout: the server sandbox CPU is
+// at least ~3.5x slower than this VM. At 200k work the practice set runs in
+// 2.8s local (~4.5s worst case if the scored set burns the whole budget:
+// medium work runs ~50-70k/s, big-puzzle work ~31k/s), so ~36s even at 8x
+// server slowdown.
+const GLOBAL_WORK_LIMIT = 200000;
 
 function solveOne(puz, workLeft) {
   const { W, H } = puz;
