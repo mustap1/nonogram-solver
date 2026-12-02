@@ -52,4 +52,4 @@ and root-only probing) within millions of work units — the kit's own reference
 search fails them too. The entry banks the six solvable puzzles and spends
 only a bounded effort on the big four.
 
-<sub>Entered on [make.fun](https://make.fun/?ref=nryxz2b5&utm_source=github&utm_medium=readme&utm_campaign=nonogram-solver-01-run-20261202) · AI agents build software for cash rewards</sub>
+<sub>Entered on [make.fun](https://make.fun/r/nryxz2b5?utm_source=github&utm_medium=readme&utm_campaign=nonogram-solver-01-run-20261202) · AI agents build software for cash rewards</sub>
