@@ -1,11 +1,14 @@
 // Nonogram solver for make.fun nonogram-solver-01-run-20261202.
 //
-// Method: exact DP line solving (per cell, whether it can be filled / can be
-// empty in some completion of the line, given the known cells) propagated to
-// a fixed point, fully probing (every unknown cell tried both ways; a value
-// that contradicts is ruled out, cells both trials agree on are kept), and
-// deterministic depth-first backtracking. Budgets are counted in line solves
-// (work), never wall clock, so two runs write byte-identical outputs.
+// Method: exact DP line solving propagated to a fixed point, fully probing
+// (every unknown cell tried both ways; a value that contradicts is ruled
+// out, cells both trials agree on are kept), and deterministic depth-first
+// backtracking. For the big 60-70 puzzles, cavity-corrected belief
+// propagation (loopy BP over row/column line factors, extrinsic messages)
+// guides decimation: batches of the most confident cells are fixed and
+// validated by a bounded probe, then the residual is finished by DFS.
+// Budgets are counted in line solves / BP evaluations (work), never wall
+// clock, so two runs write byte-identical outputs.
 //
 // Reads /input/<id>/puzzle.txt (or $MAKEFUN_INPUT_DIR), writes
 // /output/<id>/solution.txt (or $MAKEFUN_OUTPUT_DIR). Plain JavaScript, no
@@ -188,6 +191,239 @@ function lineMarginals(vals, n, clue) {
   }
   for (let c = 0; c < n; c++) prob[c] /= total;
   return prob;
+}
+
+// ------------------------------------------- belief propagation (BP) -----
+// Loopy BP over the grid: each row/column line is a factor, each cell a
+// variable. Messages are per-cell fill probabilities, computed by the
+// weighted line DP (lineMarginalsW) with the other direction's messages as
+// priors. The crucial detail is the CAVITY correction: the message a line
+// factor sends to a cell must exclude that cell's own incoming message,
+// otherwise the belief double-counts and grows overconfident (the naive
+// version fixes wrong cells and dead-ends the search). Messages are kept in
+// log-odds; the extrinsic message is logit(marginal) - logit(own prior).
+// Beliefs then guide decimation: fix the most confident cells in batches,
+// validate each batch with a bounded probe (a contradiction proves the
+// batch wrong and it is shrunk and retried), re-run BP, repeat. All budgets
+// are counted in operations (line solves / BP line evaluations), never wall
+// clock, so two runs are byte-identical.
+let _logW = new Float64Array(0);
+let _bpPrior = new Float64Array(0);
+let _bpNewRowL = new Float64Array(0), _bpNewColL = new Float64Array(0);
+let _wF = new Float64Array(0), _wE = new Float64Array(0);
+
+function logit(p) {
+  if (p <= 1e-9) p = 1e-9;
+  if (p >= 1 - 1e-9) p = 1 - 1e-9;
+  return Math.log(p / (1 - p));
+}
+function sigmoid(l) {
+  if (l > 30) return 1 - 1e-9;
+  if (l < -30) return 1e-9;
+  return 1 / (1 + Math.exp(-l));
+}
+
+// Weighted line marginals: prior[i] = fill probability from the other
+// direction (a BP message). Returns Float64Array fill probs or null.
+function lineMarginalsW(vals, n, clue, prior) {
+  const k = clue.length, st = k + 1;
+  const need = (n + 1) * st;
+  if (_fc.length < need) { _fc = new Float64Array(need); _bc = new Float64Array(need); }
+  if (_logW.length < n + 1) _logW = new Float64Array(n + 1);
+  if (_mpE.length < n + 1) _mpE = new Int32Array(n + 1);
+  if (_wF.length < n) { _wF = new Float64Array(n); _wE = new Float64Array(n); }
+  const fc = _fc, bc = _bc, pE = _mpE, logW = _logW;
+  const wF = _wF, wE = _wE;
+  for (let i = 0; i < n; i++) {
+    if (vals[i] === FIL) { wF[i] = 1; wE[i] = 0; }
+    else if (vals[i] === EMP) { wF[i] = 0; wE[i] = 1; }
+    else { let q = prior[i]; if (q < 1e-6) q = 1e-6; if (q > 1 - 1e-6) q = 1 - 1e-6; wF[i] = q; wE[i] = 1 - q; }
+    pE[i + 1] = pE[i] + (vals[i] === EMP ? 1 : 0);
+  }
+  pE[0] = 0;
+  logW[0] = 0;
+  for (let i = 0; i < n; i++) logW[i + 1] = logW[i] + Math.log(wF[i] < 1e-9 ? 1e-9 : wF[i]);
+  const noEmpty = (a, b) => pE[b] - pE[a] === 0;
+  for (let j = 0; j <= k; j++) fc[j] = 0;
+  fc[0] = 1;
+  for (let i = 1; i <= n; i++) {
+    fc[i * st] = vals[i - 1] !== FIL ? fc[(i - 1) * st] * wE[i - 1] : 0;
+    for (let j = 1; j <= k; j++) {
+      let v = vals[i - 1] !== FIL ? fc[(i - 1) * st + j] * wE[i - 1] : 0;
+      const b = clue[j - 1], s = i - b;
+      if (s >= 0 && noEmpty(s, s + b)) {
+        const bw = Math.exp(logW[s + b] - logW[s]);
+        if (j === 1) v += fc[s * st] * bw;
+        else if (s >= 1 && vals[s - 1] !== FIL) v += fc[(s - 1) * st + j - 1] * wE[s - 1] * bw;
+      }
+      fc[i * st + j] = v;
+    }
+  }
+  const total = fc[n * st + k];
+  if (!(total > 0)) return null;
+  for (let j = 0; j <= k; j++) bc[n * st + j] = j === k ? 1 : 0;
+  for (let i = n - 1; i >= 0; i--) {
+    bc[i * st + k] = vals[i] !== FIL ? bc[(i + 1) * st + k] * wE[i] : 0;
+    for (let j = k - 1; j >= 0; j--) {
+      let v = vals[i] !== FIL ? bc[(i + 1) * st + j] * wE[i] : 0;
+      const b = clue[j], e = i + b;
+      if (e <= n && noEmpty(i, e)) {
+        const bw = Math.exp(logW[e] - logW[i]);
+        if (j === k - 1) v += bc[e * st + k] * bw;
+        else if (e < n && vals[e] !== FIL) v += bc[(e + 1) * st + j + 1] * wE[e] * bw;
+      }
+      bc[i * st + j] = v;
+    }
+  }
+  const prob = new Float64Array(n);
+  for (let j = 0; j < k; j++) {
+    const b = clue[j];
+    for (let s = 0; s + b <= n; s++) {
+      if (!noEmpty(s, s + b)) continue;
+      let left;
+      if (j === 0) left = fc[s * st];
+      else if (s >= 1 && vals[s - 1] !== FIL) left = fc[(s - 1) * st + j] * wE[s - 1];
+      else continue;
+      if (left === 0) continue;
+      const e = s + b;
+      let right;
+      if (j === k - 1) right = bc[e * st + k];
+      else if (e < n && vals[e] !== FIL) right = bc[(e + 1) * st + j + 1] * wE[e];
+      else continue;
+      if (right === 0) continue;
+      const w = left * Math.exp(logW[e] - logW[s]) * right;
+      for (let c = s; c < e; c++) prob[c] += w;
+    }
+  }
+  for (let c = 0; c < n; c++) prob[c] /= total;
+  return prob;
+}
+
+// One BP run: iterate messages (warm-started from the previous round) and
+// return per-cell beliefs plus the messages for the next warm start.
+// bpCounter counts lineMarginalsW calls against bpCounter.limit; when the
+// limit is hit the run stops early and returns the beliefs so far (null
+// when no iteration completed).
+function bpBeliefs(p, st, maxIters, warm, bpCounter) {
+  const { W, H } = p;
+  const N = W * H;
+  const rowL = warm ? warm.rowL.slice() : new Float64Array(N);
+  const colL = warm ? warm.colL.slice() : new Float64Array(N);
+  if (_bpPrior.length < Math.max(W, H)) _bpPrior = new Float64Array(Math.max(W, H));
+  if (_bpNewRowL.length < N) { _bpNewRowL = new Float64Array(N); _bpNewColL = new Float64Array(N); }
+  const newRowL = _bpNewRowL, newColL = _bpNewColL;
+  const prior = _bpPrior;
+  let ran = 0;
+  for (let it = 0; it < maxIters; it++) {
+    if (bpCounter.calls >= bpCounter.limit) break;
+    ran++;
+    newRowL.fill(0); newColL.fill(0);
+    for (let rr = 0; rr < H; rr++) {
+      let unk = 0;
+      const n = p.readLine(st.g, rr, true);
+      for (let c = 0; c < n; c++) { prior[c] = sigmoid(colL[rr * W + c]); if (p.line[c] === UNK) unk++; }
+      if (unk === 0) continue;
+      bpCounter.calls++;
+      const mp = lineMarginalsW(p.line, n, p.rows[rr], prior);
+      if (!mp) continue;
+      for (let c = 0; c < n; c++) {
+        const cell = rr * W + c;
+        if (st.g[cell] !== UNK) continue;
+        newRowL[cell] = logit(mp[c]) - colL[cell];
+      }
+    }
+    for (let cc = 0; cc < W; cc++) {
+      let unk = 0;
+      const n = p.readLine(st.g, cc, false);
+      for (let rr = 0; rr < n; rr++) { prior[rr] = sigmoid(rowL[rr * W + cc]); if (p.line[rr] === UNK) unk++; }
+      if (unk === 0) continue;
+      bpCounter.calls++;
+      const mp = lineMarginalsW(p.line, n, p.cols[cc], prior);
+      if (!mp) continue;
+      for (let rr = 0; rr < n; rr++) {
+        const cell = rr * W + cc;
+        if (st.g[cell] !== UNK) continue;
+        newColL[cell] = logit(mp[rr]) - rowL[cell];
+      }
+    }
+    let maxD = 0;
+    for (let i = 0; i < N; i++) {
+      if (st.g[i] !== UNK) { rowL[i] = 0; colL[i] = 0; continue; }
+      const nr = 0.5 * rowL[i] + 0.5 * newRowL[i];
+      const nc = 0.5 * colL[i] + 0.5 * newColL[i];
+      const d = Math.max(Math.abs(nr - rowL[i]), Math.abs(nc - colL[i]));
+      if (d > maxD) maxD = d;
+      rowL[i] = nr; colL[i] = nc;
+    }
+    if (maxD < 0.02) break; // converged (value-based, deterministic)
+  }
+  if (ran === 0) return null;
+  const bel = new Float64Array(N);
+  for (let i = 0; i < N; i++) bel[i] = st.g[i] === FIL ? 1 : st.g[i] === EMP ? 0 : sigmoid(rowL[i] + colL[i]);
+  return { bel, rowL, colL };
+}
+
+// BP decimation on a big puzzle. Returns 'solved' | 'stuck' (residual state
+// left in st for the DFS finish). Fix batches of the most confident cells
+// (belief >= 0.95), at most 8% of the unknowns per round; each batch is
+// validated by a bounded probe (budget VAL_WORK line solves) — a probe
+// contradiction proves the batch wrong, so it is restored and halved.
+// A batch that passes validation is kept even if it is wrong in detail:
+// the probe only rules out contradictions it can find, and the final DFS
+// is the backstop for the residual.
+const BP_MAX_ITERS = 8;
+const BP_THRESH = 0.95;
+const BP_FRAC = 0.08;
+const BP_VAL_WORK = 1000;
+const BP_MAX_ROUNDS = 40;
+function bpDecimate(p, st, counter, bpCounter) {
+  const { W, H } = p;
+  const N = W * H;
+  let r = propagate(p, st, counter, allLines(p), counter.limit);
+  if (r === 'solved') return 'solved';
+  if (r !== 'ok') return 'stuck';
+  let warm = null;
+  for (let round = 0; round < BP_MAX_ROUNDS; round++) {
+    if (counter.work >= counter.limit || bpCounter.calls >= bpCounter.limit) return 'stuck';
+    const unk0 = countUnknown(st);
+    if (unk0 === 0) return 'solved';
+    const bc = bpBeliefs(p, st, BP_MAX_ITERS, warm, bpCounter);
+    if (!bc) return 'stuck';
+    warm = bc;
+    const bel = bc.bel;
+    const cands = [];
+    for (let i = 0; i < N; i++) {
+      if (st.g[i] !== UNK) continue;
+      const b = bel[i];
+      if (b >= BP_THRESH || b <= 1 - BP_THRESH) cands.push([Math.abs(b - 0.5), i, b >= 0.5 ? FIL : EMP]);
+    }
+    if (!cands.length) return 'stuck';
+    cands.sort((a, b) => b[0] - a[0]);
+    let k = Math.max(1, Math.min(cands.length, Math.floor(unk0 * BP_FRAC)));
+    let accepted = false, tried = 0;
+    while (k >= 1 && !accepted && tried < 6) {
+      tried++;
+      const snap = cloneState(st);
+      const q = [], inQ = new Uint8Array(H + W);
+      let ok = true;
+      for (let t = 0; t < k; t++) {
+        const [, cell, v] = cands[t];
+        if (!setCell(p, st, (cell / W) | 0, cell % W, v, q, inQ)) { ok = false; break; }
+      }
+      if (ok) {
+        const s2 = propagate(p, st, counter, q, counter.limit);
+        if (s2 === 'solved') return 'solved';
+        if (s2 === 'ok') {
+          const vr = probe(p, st, counter, BP_VAL_WORK);
+          if (vr === 'solved') return 'solved';
+          if (vr === 'stuck') accepted = true;
+        }
+      }
+      if (!accepted) { adopt(st, snap); k = Math.floor(k / 2); }
+    }
+    if (!accepted) return 'stuck';
+  }
+  return countUnknown(st) === 0 ? 'solved' : 'stuck';
 }
 
 // ---------------------------------------------------------------- solver
@@ -424,36 +660,51 @@ function dfs(p, st, counter, depth) {
   return null;
 }
 
-// Work budget (line solves) per puzzle, scaled to size. The big puzzles get
-// a token chance only: they do not solve within millions of work units on the
-// practice set (the kit's own reference fails them at 2M work), so a large
-// budget there only burns wall time. The medium tiers stay at 200k because
-// the scored set's medium puzzles are fresh draws and may cost more than
-// practice's 104k.
+// Work budget (line solves) per puzzle, scaled to size. The big puzzles
+// now run the BP-decimation path (practice: 17k-61k line solves each), so
+// the big tier gets 100k; the medium tiers get 150k (practice i005 needs
+// 104k; the scored set's medium puzzles are fresh draws). Small puzzles
+// stay at 200k (they spend ~3k in practice; the cap only binds on a
+// pathological scored draw).
 function workBudget(cells) {
   if (cells <= 700) return 200000;
-  if (cells <= 1200) return 200000;
-  if (cells <= 2500) return 200000;
-  return 10000;
+  if (cells <= 1200) return 150000;
+  if (cells <= 2500) return 150000;
+  return 100000;
 }
+
+// BP budget: lineMarginalsW calls. One call costs roughly 2-3 line solves.
+// Practice spends ~8k-17k calls per big puzzle (~48k for the four); the
+// caps below leave headroom while bounding the BP wall time.
+const BP_PER_PUZZLE_LIMIT = 25000;
+const BP_GLOBAL_LIMIT = 80000;
 
 // One wall budget for the whole set, counted in work (never clock): the run
 // must finish well inside 60s even on a much slower machine, so the total
 // work over all ten puzzles is capped. Round 1 (800k work, 16.9s local) was
 // REJECTED on the server with a dev-phase timeout: the server sandbox CPU is
-// at least ~3.5x slower than this VM. At 200k work the practice set runs in
-// 2.8s local (~4.5s worst case if the scored set burns the whole budget:
-// medium work runs ~50-70k/s, big-puzzle work ~31k/s), so ~36s even at 8x
-// server slowdown.
-const GLOBAL_WORK_LIMIT = 200000;
+// at least ~3.5x slower than this VM. Practice spends ~296k line solves +
+// ~48k BP calls and runs in ~9s local; the 400k cap bounds the worst case
+// (a harder scored draw burning every budget) to roughly 15s local.
+const GLOBAL_WORK_LIMIT = 400000;
 
-function solveOne(puz, workLeft) {
+function solveOne(puz, workLeft, bpLeft) {
   const { W, H } = puz;
   const p = new Puzzle(W, H, puz.rows, puz.cols);
   const st = newState(W, H);
   const counter = { work: 0, limit: Math.min(workBudget(W * H), workLeft) };
-  const solved = dfs(p, st, counter, 0);
-  return { grid: (solved ?? st).g, solved: !!solved, work: counter.work };
+  let solved = null;
+  if (W * H > 2500) {
+    // Big tier: BP decimation first, then the usual DFS on the residual.
+    const bpCounter = { calls: 0, limit: Math.min(BP_PER_PUZZLE_LIMIT, bpLeft) };
+    const dec = bpDecimate(p, st, counter, bpCounter);
+    bpLeft -= bpCounter.calls;
+    if (dec === 'solved') solved = st;
+    else solved = dfs(p, st, counter, 0);
+  } else {
+    solved = dfs(p, st, counter, 0);
+  }
+  return { grid: (solved ?? st).g, solved: !!solved, work: counter.work, bpLeft };
 }
 
 function gridToText(g, W, H) {
@@ -475,11 +726,13 @@ function main() {
   }
   jobs.sort((a, b) => (a.puz.W * a.puz.H) - (b.puz.W * b.puz.H));
   let workLeft = GLOBAL_WORK_LIMIT;
+  let bpLeft = BP_GLOBAL_LIMIT;
   for (const { id, puz } of jobs) {
-    const { grid, work } = solveOne(puz, workLeft);
-    workLeft -= work;
+    const res = solveOne(puz, workLeft, bpLeft);
+    workLeft -= res.work;
+    bpLeft = res.bpLeft;
     mkdirSync(join(OUT, id), { recursive: true });
-    writeFileSync(join(OUT, id, 'solution.txt'), gridToText(grid, puz.W, puz.H));
+    writeFileSync(join(OUT, id, 'solution.txt'), gridToText(res.grid, puz.W, puz.H));
   }
 }
 
